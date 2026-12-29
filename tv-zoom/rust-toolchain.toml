@@ -1,0 +1,5 @@
+[toolchain]
+# Later versions may refuse the soft-float/neon flags used in build.sh.
+channel = "1.101.0"
+profile = "minimal"
+targets = ["armv7-unknown-linux-gnueabi"]

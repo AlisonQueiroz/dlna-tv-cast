@@ -4,7 +4,9 @@ Fork of [nezdelion/dlna-tv-cast](https://github.com/nezdelion/dlna-tv-cast), the
 the base of everything here. This version was made for one LG TV (UM7570PSB, webOS 4.10.2), with
 most of the code written with the help of an AI assistant (Claude).
 
-**Download:** see [Releases](../../releases). The app needs Android 10 or newer.
+**Download:** see [Releases](../../releases). The app needs Android 10 or newer. The files are built
+by GitHub from this code; check one with `gh attestation verify <file> -R AlisonQueiroz/dlna-tv-cast`
+(releases after 0.1.3-lg11).
 
 ## What this fork adds
 
@@ -114,7 +116,8 @@ Without these properties the release APK is built unsigned.
 ## Continuous integration
 
 - `.github/workflows/ci.yml` runs on every push to `main` and on pull requests: core tests, debug build and lint. The debug APK and reports are attached to the run as artifacts.
-- `.github/workflows/release.yml` runs on tags `v*`: builds the signed release APK and attaches it to the GitHub release. It needs four repository secrets: `RELEASE_KEYSTORE_BASE64` (`base64 -w0 your.jks`), `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`. Bump `versionCode`/`versionName` in `app/build.gradle.kts`, then `git tag v0.2.0 && git push origin v0.2.0`.
+- `.github/workflows/release.yml` runs on tags `v*`: tests and builds the app and the TV helper, signs the APK, records where the files came from and publishes the release. Started by hand, it does the same without publishing. The signing key is only visible to the `sign` job, through the `release` environment, which needs four secrets: `RELEASE_KEYSTORE_BASE64` (`base64 -w0 your.jks`), `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`. With another key, also change `CERTIFICATE` in the file.
+- New release: change `versionCode` and `versionName` in `app/build.gradle.kts`, commit, then `git tag v<versionName> && git push fork main v<versionName>` (`fork` is this repository).
 
 ## Install
 

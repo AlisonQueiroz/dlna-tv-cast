@@ -43,5 +43,6 @@ sh /var/lib/webosbrew/foto-zoom/uninstall.sh
 
 ## Build
 
-`build.sh` needs Rust and an ARM linker; see the comments in it. The commands are described at the
+`build.sh` tests, builds and packs it on Linux; see the comments in it. The release files are made with
+it on GitHub. The commands are described at the
 top of `src/main.rs`. `test/` has two small clients that talk to a running program.
