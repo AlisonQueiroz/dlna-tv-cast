@@ -1,0 +1,8 @@
+#!/bin/sh
+# Zoom of the photo or video on screen, asked for by the phone (DLNA TV Cast). Undo: sh /var/lib/webosbrew/foto-zoom/uninstall.sh
+D=/var/lib/webosbrew/foto-zoom
+[ -x $D/tv-zoom ] || exit 0
+pidof tv-zoom >/dev/null && exit 0
+# Starts it again if it ever stops, but gives up after 30 times.
+setsid sh -c 'echo $$ >/tmp/foto-zoom.pid; i=0
+while [ $i -lt 30 ] && [ -x '$D'/tv-zoom ]; do '$D'/tv-zoom >/tmp/foto-zoom.log 2>&1; i=$((i+1)); sleep 3; done; rm -f /tmp/foto-zoom.pid' </dev/null >/dev/null 2>&1 &

@@ -7,6 +7,8 @@ import io.github.nezdelion.dlnatvcast.core.session.TransportState
 class UpnpRendererClient(
     val device: RendererDevice,
     private val soap: SoapClient = SoapClient(),
+    /** LG TVs answer Play only once the item is open: 5 to 9 s for photos, measured. */
+    private val playSoap: SoapClient = SoapClient(timeoutMs = 20_000),
 ) : RendererClient {
     override val name: String get() = device.friendlyName
     override val hasRenderingControl: Boolean get() = device.renderingControlUrl != null
@@ -20,11 +22,15 @@ class UpnpRendererClient(
     }
 
     override suspend fun setUri(url: String, metadata: String) {
-        avt("SetAVTransportURI", "CurrentURI" to url, "CurrentURIMetaData" to metadata)
+        // The TV may still be opening the previous item and answer only after that.
+        playSoap.call(
+            device.avTransportControlUrl, device.avTransportType, "SetAVTransportURI",
+            listOf(INSTANCE, "CurrentURI" to url, "CurrentURIMetaData" to metadata),
+        )
     }
 
     override suspend fun play() {
-        avt("Play", "Speed" to "1")
+        playSoap.call(device.avTransportControlUrl, device.avTransportType, "Play", listOf(INSTANCE, "Speed" to "1"))
     }
 
     override suspend fun pause() {

@@ -1,4 +1,47 @@
-# DLNA TV Cast
+# DLNA TV Cast (fork for LG TVs)
+
+Fork of [nezdelion/dlna-tv-cast](https://github.com/nezdelion/dlna-tv-cast), the original app and
+the base of everything here. This version was made for one LG TV (UM7570PSB, webOS 4.10.2), with
+most of the code written with the help of an AI assistant (Claude).
+
+**Download:** see [Releases](../../releases). The app needs Android 10 or newer.
+
+## What this fork adds
+
+On any DLNA TV:
+
+- Original photos are sent untouched when the TV can open them. Very large (150/200 MP), HEIC,
+  WebP and progressive JPEG photos go as a JPEG copy. The size limits were measured on the LG above.
+- Small photos are enlarged to fill the screen.
+- Pinch to zoom a photo on the phone; the TV gets that part cut from the original.
+- Waits longer for slow TVs and recovers from UPnP error 701.
+
+Only on a **rooted LG TV** with the optional helper [tv-zoom](tv-zoom/README.md):
+
+| | Ordinary DLNA | With the helper |
+|---|---|---|
+| Photo to photo | 5 to 6 s | about 0.05 s once the next photo is loaded |
+| Photo to Full HD video | about 3 to 4 s | about 0.5 s |
+| Photo to 4K video | about 3 to 4 s | first frame at once, then the video after a few seconds |
+| Zoom | new picture, several seconds | live, videos too |
+
+Times measured on that one TV; yours will differ.
+
+## Warnings
+
+- **The helper was tested on one TV model only.** It uses private LG interfaces and may freeze or
+  restart other TVs. The app alone needs no root and changes nothing on the TV.
+- **The helper has no password:** any device on the local network can use it. Details in
+  [tv-zoom/README.md](tv-zoom/README.md).
+- The app has the same package name as the original but another signature, so the two cannot be
+  installed together: uninstall the original first.
+- No warranty and no promise of support.
+
+---
+
+The rest of this page is the original README.
+
+## About the app
 
 Android app that appears in the system Share sheet for photos, videos and music and plays
 them on a DLNA/UPnP TV or renderer. Files are streamed straight from the phone over HTTP

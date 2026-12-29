@@ -56,6 +56,8 @@ class MediaServer(
     }
     private val scope = CoroutineScope(SupervisorJob() + executor.asCoroutineDispatcher())
     private val lock = Any()
+    private val views = LinkedHashMap<Int, MediaItem>()
+    private var viewCount = 0
     private val pending = LinkedHashSet<Socket>()
     private val active = HashSet<Socket>()
     private var serverSocket: ServerSocket? = null
@@ -79,9 +81,19 @@ class MediaServer(
         return this
     }
 
-    fun urlFor(index: Int): String {
+    fun urlFor(index: Int): String = urlFor(index, items[index])
+
+    private fun urlFor(index: Int, item: MediaItem): String {
         val authority = advertisedAuthority ?: "${hostLiteral(bindAddress)}:$localPort"
-        return "http://$authority/$token/$index/${fileName(items[index])}"
+        return "http://$authority/$token/$index/${fileName(item)}"
+    }
+
+    /** Serves one more item, a zoomed view of a photo, under a URL of its own; only the latest few stay. */
+    fun addView(item: MediaItem): String = synchronized(views) {
+        val index = items.size + viewCount++
+        views[index] = item
+        while (views.size > MAX_VIEWS) views.remove(views.keys.first())
+        urlFor(index, item)
     }
 
     override fun close() {
@@ -275,7 +287,7 @@ class MediaServer(
         val parts = path.substringBefore('?').trimStart('/').split('/')
         if (parts.size < 2 || parts[0] != token) return null
         val index = parts[1].toIntOrNull() ?: return null
-        return items.getOrNull(index)
+        return items.getOrNull(index) ?: synchronized(views) { views[index] }
     }
 
     private fun copy(source: ByteSource, offset: Long, count: Long?, out: OutputStream) {
@@ -373,6 +385,9 @@ class MediaServer(
             val host = address.hostAddress
             return if (host.contains(':')) "[$host]" else host
         }
+
+        /** The renderer may still be reading the previous view when the next one is ready. */
+        private const val MAX_VIEWS = 3
 
         internal fun fileName(item: MediaItem): String {
             val ext = extensionFor(item.mime)

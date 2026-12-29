@@ -1,0 +1,4 @@
+target/
+/tv-zoom
+__pycache__/
+*.tar.gz

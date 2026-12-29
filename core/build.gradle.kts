@@ -40,6 +40,7 @@ tasks.test {
     }
     if (rendererLocation != null) {
         systemProperty("tvcast.renderer", rendererLocation)
+        providers.gradleProperty("photo").orNull?.let { systemProperty("tvcast.photo", it) }
         outputs.upToDateWhen { false }
         testLogging {
             showStandardStreams = true

@@ -44,6 +44,16 @@ class MediaServerTest {
     }
 
     @Test
+    fun `views get URLs of their own and only the latest stay`() = client().use { c ->
+        val urls = (1..5).map { server.addView(MediaItem("Holiday photo.jpg", ByteArraySource(ByteArray(it), "image/jpeg"))) }
+        assertEquals(5, urls.toSet().size)
+        assertEquals(5, c.request("GET", URI(urls[4]).rawPath).body.size)
+        assertEquals(3, c.request("GET", URI(urls[2]).rawPath).body.size)
+        assertEquals(200, c.request("GET", path(0)).status)
+        assertEquals(404, c.request("GET", URI(urls[0]).rawPath).status)
+    }
+
+    @Test
     fun `tokens differ between sessions`() {
         val other = MediaServer(emptyList(), InetAddress.getLoopbackAddress())
         assertFalse(other.token == server.token)

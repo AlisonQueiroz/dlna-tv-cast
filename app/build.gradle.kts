@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.nezdelion.dlnatvcast"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 15
+        versionName = "0.1.3-lg11"
     }
 
     signingConfigs {

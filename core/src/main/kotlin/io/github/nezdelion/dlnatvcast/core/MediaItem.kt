@@ -16,7 +16,12 @@ enum class MediaKind {
 }
 
 /** One shared item: what the user sees as a title plus the bytes to serve. */
-class MediaItem(val title: String, val source: ByteSource) {
+class MediaItem(
+    val title: String,
+    val source: ByteSource,
+    /** Full-resolution picture behind [source] when that is a reduced copy. */
+    val original: ByteSource? = null,
+) {
     val mime: String get() = source.mime
     val kind: MediaKind get() = MediaKind.fromMime(source.mime) ?: MediaKind.VIDEO
 }

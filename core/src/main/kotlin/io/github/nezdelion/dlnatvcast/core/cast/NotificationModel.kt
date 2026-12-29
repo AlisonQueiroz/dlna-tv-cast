@@ -21,8 +21,10 @@ data class NotificationModel(
     /** Null for images or when the duration is unknown. */
     val positionSec: Long?,
     val durationSec: Long?,
+    val canPause: Boolean = true,
 ) {
-    val playing: Boolean get() = transport == TransportState.PLAYING
+    /** Decides between the pause and the play button; photos cannot be paused. */
+    val playing: Boolean get() = transport == TransportState.PLAYING && canPause
 
     companion object {
         const val POSITION_STEP_SEC = 5L
@@ -40,6 +42,7 @@ data class NotificationModel(
                 hasNext = state.hasNext,
                 positionSec = if (timed) (state.positionSec ?: 0) / POSITION_STEP_SEC * POSITION_STEP_SEC else null,
                 durationSec = if (timed) state.durationSec else null,
+                canPause = state.canPause,
             )
         }
     }

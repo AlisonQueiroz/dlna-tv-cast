@@ -1,7 +1,11 @@
 package io.github.nezdelion.dlnatvcast.core.session
 
 import io.github.nezdelion.dlnatvcast.core.MediaKind
+import io.github.nezdelion.dlnatvcast.core.image.PhotoView
+import io.github.nezdelion.dlnatvcast.core.image.PixelRect
+import io.github.nezdelion.dlnatvcast.core.live.VideoStatus
 import io.github.nezdelion.dlnatvcast.core.upnp.DidlLite
+import io.github.nezdelion.dlnatvcast.core.upnp.UpnpException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -21,6 +25,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.net.SocketTimeoutException
 
 /** One queue entry as the renderer sees it: a URL on the phone's HTTP server plus metadata. */
 data class QueueEntry(
@@ -45,11 +50,37 @@ data class SessionState(
     val error: String? = null,
     val rendererLost: Boolean = false,
     val closed: Boolean = false,
+    /** Zoom asked for on the current photo; null when it is shown whole. */
+    val zoom: PhotoView? = null,
 ) {
     val current: QueueEntry get() = queue[index]
     val hasPrevious: Boolean get() = index > 0
     val hasNext: Boolean get() = index < queue.lastIndex
+    /** Renderers refuse Pause for photos. */
+    val canPause: Boolean get() = current.kind != MediaKind.IMAGE
     val canSeek: Boolean get() = current.kind != MediaKind.IMAGE && durationSec != null
+}
+
+/** Shows photos and videos on the TV without opening them there, when the TV can do that. */
+interface FastViewer {
+    /** Shows the item at [index] in place of the one on screen; false when it has to be opened. */
+    suspend fun show(index: Int): Boolean
+
+    /** The item that [show] was asked for is now the current one. */
+    fun shown()
+
+    /** The TV is about to open an item itself. */
+    suspend fun leave()
+
+    // For a video brought up by [show]; they throw [IOException] like [RendererClient].
+
+    /** Goes on after a pause, or from the start after the end. */
+    suspend fun play()
+    suspend fun pause()
+    suspend fun seek(positionSec: Long)
+
+    /** Null when the video was closed on the TV. */
+    suspend fun video(): VideoStatus?
 }
 
 data class SessionTiming(
@@ -61,6 +92,9 @@ data class SessionTiming(
     /** Volume/mute refresh period; runs apart from transport polling. */
     val volumeRefreshMs: Long = 5_000,
     val closeStopTimeoutMs: Long = 3_000,
+    /** How often an item is sent again when the renderer answers 701 "Transition not available". */
+    val stuckRetries: Int = 4,
+    val stuckDelayMs: Long = 1_500,
 )
 
 /**
@@ -98,12 +132,48 @@ class CastSession(
     // Natural-end detection, reset for every item.
     private var sawPlaying = false
     private var userStopped = false
+    /** Zoomed picture shown in place of the current photo. */
+    private var view: QueueEntry? = null
+    private var viewArea: PixelRect? = null
+
+    /** Part of the current photo the TV has open; null while it opens one or shows none. */
+    @Volatile var onTv: Shown? = null
+        private set
+
+    @Volatile var fast: FastViewer? = null
+
+    private val _opened = MutableStateFlow(0)
+    /** Counts the items the renderer has opened. */
+    val opened: StateFlow<Int> = _opened.asStateFlow()
+
+    /** [area] is null for the whole photo; [byFast]: a video that [fast] plays, not the renderer. */
+    data class Shown(val index: Int, val area: PixelRect?, val byFast: Boolean = false)
+
+    /** Set while [fast] and not the renderer plays the current video. */
+    private val player: FastViewer? get() = fast.takeIf { onTv?.byFast == true }
+    /** The video was closed on the TV; the renderer still tells about the photo below. */
+    private var detached = false
+    /** When that video ends, if it goes on like this. */
+    private var endsAtMs: Long? = null
+
+    /** Counts choices of an item and stops, so a zoom prepared before one of them can tell. */
+    @Volatile private var selections = 0
+    @Volatile var stops = 0
+        private set
     private var lastPositionSec: Long? = null
     private var lastPlayingAtMs: Long? = null
     /** A poll failed since PLAYING was last seen: the position can no longer be projected. */
     private var discontinuity = false
 
     @Volatile private var lastAnswerAtMs = 0L
+
+    /** The renderer is opening an item, which may take longer than [SessionTiming.lostAfterMs]. */
+    @Volatile private var opening = false
+
+    private val volumes = Channel<Int>(Channel.CONFLATED)
+    @Volatile private var volumeChanges = 0
+    /** Chosen by the user and not yet accepted by the renderer. */
+    @Volatile private var volumePending: Int? = null
 
     /** Starts polling and plays [startIndex]. */
     fun start(startIndex: Int = 0) {
@@ -112,7 +182,10 @@ class CastSession(
         lastAnswerAtMs = now()
         sessionScope.launch { pollLoop() }
         sessionScope.launch { watchdogLoop() }
-        if (renderer.hasRenderingControl) sessionScope.launch { volumeLoop() }
+        if (renderer.hasRenderingControl) {
+            sessionScope.launch { volumeLoop() }
+            sessionScope.launch { sendVolumes() }
+        }
         sessionScope.launch { locked { playLocked(startIndex) } }
     }
 
@@ -122,48 +195,105 @@ class CastSession(
         wake.trySend(Unit)
     }
 
-    suspend fun playItem(index: Int) = locked { playLocked(index) }
+    suspend fun playItem(index: Int) = select { goLocked(index) }
 
-    suspend fun next() = locked {
-        if (_state.value.hasNext) playLocked(_state.value.index + 1)
+    suspend fun next() = select {
+        if (_state.value.hasNext) goLocked(_state.value.index + 1)
     }
 
-    suspend fun previous() = locked {
-        if (_state.value.hasPrevious) playLocked(_state.value.index - 1)
+    suspend fun previous() = select {
+        if (_state.value.hasPrevious) goLocked(_state.value.index - 1)
     }
+
+    private suspend fun select(block: suspend () -> Unit) {
+        selections++
+        locked(block)
+    }
+
+    /** A zoom asked for by the user; its picture is prepared outside and handed to [showView]. */
+    class ZoomRequest internal constructor(val index: Int, val zoom: PhotoView?, internal val selection: Int, internal val stops: Int)
+
+    /**
+     * Notes that the photo at [index] is wanted at [zoom], or whole when null. [stops] is the value
+     * of [CastSession.stops] when the user made the choice.
+     */
+    fun requestZoom(index: Int, zoom: PhotoView?, stops: Int = this.stops): ZoomRequest? {
+        if (_state.value.index != index || _state.value.current.kind != MediaKind.IMAGE) return null
+        _state.update { it.copy(zoom = zoom) }
+        return ZoomRequest(index, zoom, selections, stops)
+    }
+
+    /** Notes the zoom of the video at [index]; the TV forgets it when the video is opened again. */
+    fun noteVideoZoom(index: Int, zoom: PhotoView?): Boolean {
+        if (_state.value.index != index || _state.value.current.kind != MediaKind.VIDEO) return false
+        _state.update { it.copy(zoom = zoom) }
+        return true
+    }
+
+    /**
+     * Shows [view], the picture prepared for [request], or the whole photo when null. Dropped when
+     * another item has been chosen meanwhile; after a Stop it is only kept for the next Play.
+     */
+    suspend fun showView(request: ZoomRequest, view: QueueEntry?, area: PixelRect? = null) = locked {
+        if (request.selection != selections) return@locked
+        this.view = view
+        viewArea = area.takeIf { view != null }
+        if (request.stops == stops) playLocked(request.index, keepView = true)
+    }
+
+    /** The TV got the part [area] of the photo by another way than [showView]. */
+    fun noteShown(request: ZoomRequest, area: PixelRect) {
+        if (request.selection == selections && onTv != null) onTv = Shown(request.index, area)
+    }
+
+    /** The same for a picture nobody asked for by a [ZoomRequest]; [before] is what it replaced. */
+    fun noteShown(before: Shown, area: PixelRect?): Boolean {
+        if (onTv !== before) return false
+        onTv = Shown(before.index, area)
+        return true
+    }
+
+    /** Shows a problem that happened before the renderer was involved. */
+    fun report(message: String) = _state.update { it.copy(error = message) }
 
     suspend fun pause() = command {
-        renderer.pause()
+        player?.pause() ?: renderer.pause()
         _state.update { it.copy(transport = TransportState.PAUSED_PLAYBACK) }
     }
 
     /** Resumes after pause, or plays the current item again after a stop. */
     suspend fun resume() {
-        if (_state.value.transport == TransportState.NO_MEDIA_PRESENT) {
-            playItem(_state.value.index)
+        // A bare Play soon after Stop can leave LG TVs hanging, videos too: send the item again.
+        val stopped = _state.value.transport == TransportState.NO_MEDIA_PRESENT || _state.value.transport == TransportState.STOPPED
+        if (stopped && player == null || _state.value.current.kind == MediaKind.IMAGE) {
+            locked { playLocked(_state.value.index, keepView = true) }
             return
         }
         command {
-            if (_state.value.transport == TransportState.STOPPED) resetEndDetection()
             userStopped = false
-            renderer.play()
+            player?.play() ?: renderer.play()
             _state.update { it.copy(transport = TransportState.PLAYING) }
         }
     }
 
     suspend fun togglePlayPause() {
-        if (_state.value.transport == TransportState.PLAYING) pause() else resume()
+        if (_state.value.transport == TransportState.PLAYING && _state.value.canPause) pause() else resume()
     }
 
-    suspend fun stop() = command {
-        userStopped = true
-        renderer.stop()
-        _state.update { it.copy(transport = TransportState.STOPPED, positionSec = 0) }
+    suspend fun stop() {
+        stops++
+        onTv = null
+        command {
+            userStopped = true
+            renderer.stop()
+            _state.update { it.copy(transport = TransportState.STOPPED, positionSec = 0) }
+        }
     }
 
     suspend fun seek(positionSec: Long) = command {
         val target = positionSec.coerceAtLeast(0)
-        renderer.seek(target)
+        player?.seek(target) ?: renderer.seek(target)
+        endsAtMs = null
         lastPositionSec = target
         lastPlayingAtMs = if (_state.value.transport == TransportState.PLAYING) now() else null
         _state.update { it.copy(positionSec = target) }
@@ -175,7 +305,28 @@ class CastSession(
         _state.update { it.copy(volume = v) }
     }
 
-    suspend fun changeVolume(delta: Int) = setVolume((_state.value.volume ?: 0) + delta)
+    /**
+     * Shows the new volume at once and sends the latest one, so quick steps add up instead of each
+     * waiting for the renderer.
+     */
+    fun changeVolume(delta: Int) {
+        val target = ((_state.value.volume ?: return) + delta).coerceIn(0, 100)
+        volumeChanges++
+        volumePending = target
+        _state.update { it.copy(volume = target) }
+        volumes.trySend(target)
+    }
+
+    private suspend fun sendVolumes() {
+        for (volume in volumes) {
+            try {
+                renderer.setVolume(volume)
+            } catch (e: IOException) {
+                _state.update { it.copy(error = e.message ?: "Renderer error") }
+            }
+            if (volumePending == volume) volumePending = null
+        }
+    }
 
     suspend fun toggleMute() = command {
         val target = !(_state.value.muted ?: false)
@@ -239,20 +390,99 @@ class CastSession(
         }
     }
 
-    private suspend fun playLocked(index: Int) {
-        val entry = _state.value.queue.getOrNull(index) ?: return
+    private suspend fun goLocked(index: Int) {
+        if (!showFast(index)) playLocked(index)
+    }
+
+    /** From a photo, or a video in its place, to another item the TV may not need to open anything. */
+    private suspend fun showFast(index: Int): Boolean {
+        val viewer = fast ?: return false
+        val state = _state.value
+        val stopped = state.transport == TransportState.STOPPED || state.transport == TransportState.NO_MEDIA_PRESENT
+        if (onTv == null || player == null && (stopped || state.current.kind != MediaKind.IMAGE)) return false
+        if ((state.queue.getOrNull(index)?.kind ?: MediaKind.AUDIO) == MediaKind.AUDIO) return false
+        onTv = null
         resetEndDetection()
         userStopped = false
         _state.update {
-            it.copy(index = index, transport = TransportState.TRANSITIONING, positionSec = null, durationSec = null, error = null)
+            it.copy(index = index, transport = TransportState.TRANSITIONING, positionSec = null, durationSec = null, error = null, zoom = null)
         }
+        val done = try {
+            opening = true
+            viewer.show(index)
+        } finally {
+            opening = false
+        }
+        lastAnswerAtMs = now()
+        if (!done) return false
+        view = null
+        viewArea = null
+        detached = false
+        onTv = Shown(index, null, byFast = state.queue[index].kind == MediaKind.VIDEO)
+        _state.update { it.copy(transport = TransportState.PLAYING) }
+        viewer.shown()
+        return true
+    }
+
+    private suspend fun playLocked(index: Int, keepView: Boolean = false) {
+        val item = _state.value.queue.getOrNull(index) ?: return
+        if (!keepView) {
+            view = null
+            viewArea = null
+        }
+        onTv = null
+        val entry = view ?: item
+        resetEndDetection()
+        userStopped = false
+        _state.update {
+            it.copy(index = index, transport = TransportState.TRANSITIONING, positionSec = null, durationSec = null, error = null, zoom = it.zoom.takeIf { keepView && item.kind == MediaKind.IMAGE })
+        }
+        fast?.leave()
+        var stuckRetries = 0
+        var silent = false
+        while (true) {
+            try {
+                opening = true
+                renderer.setUri(entry.url, DidlLite.item(entry.title, entry.url, entry.mime, entry.kind, entry.size))
+                // Polls wait for the slow Play of LG TVs: its answers count as signs of life.
+                lastAnswerAtMs = now()
+                renderer.play()
+                lastAnswerAtMs = now()
+                detached = false
+                onTv = Shown(index, viewArea)
+                _opened.value++
+                return
+            } catch (e: IOException) {
+                // No answer at all is the same hang, but costs 20 s: worth one more attempt only.
+                val stuck = (e as? UpnpException)?.code == TRANSITION_NOT_AVAILABLE || e is SocketTimeoutException && !silent
+                if (e is SocketTimeoutException) silent = true
+                if (stuck && stuckRetries < timing.stuckRetries) {
+                    stuckRetries++
+                    lastAnswerAtMs = now()
+                    unstick()
+                    continue
+                }
+                // Other faults are not retried: the user sees them and decides.
+                _state.update { it.copy(transport = TransportState.STOPPED, error = e.message ?: "Renderer error") }
+                return
+            } finally {
+                opening = false
+            }
+        }
+    }
+
+    /**
+     * LG TVs can hang in a private LG_TRANSITIONING state where they refuse everything with
+     * fault 701 except Stop; after a Stop the item can be sent again.
+     */
+    private suspend fun unstick() {
         try {
-            renderer.setUri(entry.url, DidlLite.item(entry.title, entry.url, entry.mime, entry.kind, entry.size))
-            renderer.play()
-        } catch (e: IOException) {
-            // No silent retry: the user sees the fault and decides.
-            _state.update { it.copy(transport = TransportState.STOPPED, error = e.message ?: "Renderer error") }
+            renderer.stop()
+            lastAnswerAtMs = now()
+        } catch (_: IOException) {
+            // The next attempt shows whether it helped.
         }
+        delay(timing.stuckDelayMs)
     }
 
     private fun resetEndDetection() {
@@ -260,6 +490,7 @@ class CastSession(
         lastPositionSec = null
         lastPlayingAtMs = null
         discontinuity = false
+        endsAtMs = null
     }
 
     private suspend fun pollLoop() {
@@ -269,7 +500,8 @@ class CastSession(
             // Fixed rate: the interval runs from the start of the poll, so a slow renderer
             // or network does not stretch the time until a change becomes visible.
             val interval = if (foreground) timing.foregroundPollMs else timing.backgroundPollMs
-            val wait = interval - (now() - startedAt)
+            // The end of a video is noticed at once where the TV tells the place exactly.
+            val wait = minOf(startedAt + interval, endsAtMs?.plus(END_MARGIN_MS)?.coerceAtLeast(startedAt + END_POLL_MS) ?: Long.MAX_VALUE) - now()
             if (wait > 0) withTimeoutOrNull(wait) { wake.receive() }
         }
     }
@@ -279,9 +511,15 @@ class CastSession(
         while (true) {
             try {
                 coroutineScope {
+                    val changes = volumeChanges
+                    val pending = volumePending != null
                     val volume = async { renderer.volume() }
                     val muted = async { renderer.muted() }
-                    _state.update { it.copy(volume = volume.await(), muted = muted.await()) }
+                    val answer = volume.await()
+                    val mute = muted.await()
+                    // An answer from around a change by the user may be the old volume.
+                    val current = !pending && changes == volumeChanges
+                    _state.update { it.copy(volume = if (current) answer else it.volume, muted = mute) }
                 }
             } catch (_: IOException) {
                 // Transport polling reports connectivity.
@@ -296,7 +534,7 @@ class CastSession(
      */
     private suspend fun watchdogLoop() {
         while (true) {
-            val remaining = lastAnswerAtMs + timing.lostAfterMs - now()
+            val remaining = (if (opening) now() else lastAnswerAtMs) + timing.lostAfterMs - now()
             if (remaining > 0) {
                 delay(remaining)
             } else {
@@ -307,6 +545,7 @@ class CastSession(
     }
 
     private suspend fun pollLocked() {
+        player?.let { return pollFast(it) }
         var transport = TransportState.UNKNOWN
         var position = PositionInfo(null, null)
         try {
@@ -325,7 +564,35 @@ class CastSession(
         }
         lastAnswerAtMs = now()
         if (_state.value.rendererLost) _state.update { it.copy(rendererLost = false) }
-        onPoll(transport, position)
+        if (!detached) onPoll(transport, position)
+    }
+
+    private suspend fun pollFast(player: FastViewer) {
+        val video = try {
+            player.video()
+        } catch (_: IOException) {
+            endsAtMs = null
+            return
+        }
+        lastAnswerAtMs = now()
+        if (_state.value.rendererLost) _state.update { it.copy(rendererLost = false) }
+        endsAtMs = null
+        if (video == null) {
+            // Closed with the remote control, or by another program.
+            onTv = null
+            detached = true
+            _state.update { it.copy(transport = TransportState.STOPPED, positionSec = 0) }
+        } else if (video.transport == TransportState.STOPPED && _state.value.hasNext) {
+            goLocked(_state.value.index + 1)
+        } else {
+            if (video.transport == TransportState.PLAYING && video.lengthMs > 0) endsAtMs = now() + video.lengthMs - video.positionMs
+            _state.update {
+                it.copy(
+                    transport = video.transport, positionSec = video.positionMs / 1000,
+                    durationSec = (video.lengthMs / 1000).takeIf { s -> s > 0 } ?: it.durationSec,
+                )
+            }
+        }
     }
 
     private suspend fun onPoll(transport: TransportState, position: PositionInfo) {
@@ -353,7 +620,7 @@ class CastSession(
                 val finished = sawPlaying && !userStopped && state.current.kind != MediaKind.IMAGE && reachedEnd(state)
                 resetEndDetection()
                 if (finished && state.hasNext) {
-                    playLocked(state.index + 1)
+                    goLocked(state.index + 1)
                 } else {
                     _state.update { it.copy(transport = transport, positionSec = 0) }
                 }
@@ -375,5 +642,11 @@ class CastSession(
         val position = lastPositionSec ?: return false
         val elapsedSec = lastPlayingAtMs?.let { (now() - it) / 1000 } ?: 0
         return position + elapsedSec >= duration - timing.endToleranceSec
+    }
+
+    private companion object {
+        const val TRANSITION_NOT_AVAILABLE = 701
+        const val END_MARGIN_MS = 50L
+        const val END_POLL_MS = 200L
     }
 }

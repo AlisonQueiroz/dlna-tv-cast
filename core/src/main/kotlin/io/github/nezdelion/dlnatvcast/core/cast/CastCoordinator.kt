@@ -2,6 +2,7 @@ package io.github.nezdelion.dlnatvcast.core.cast
 
 import io.github.nezdelion.dlnatvcast.core.MediaItem
 import io.github.nezdelion.dlnatvcast.core.http.MediaServer
+import io.github.nezdelion.dlnatvcast.core.image.PixelRect
 import io.github.nezdelion.dlnatvcast.core.session.CastSession
 import io.github.nezdelion.dlnatvcast.core.session.QueueEntry
 import io.github.nezdelion.dlnatvcast.core.session.RendererClient
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
+import java.net.URI
 
 /** Why nothing is being cast; the renderer was not contacted. */
 sealed interface CastFailure {
@@ -112,6 +114,22 @@ class CastCoordinator<T>(
         startSession(res, device)
     }
 
+    /** The item at [index] of [session], or null when that session is over. */
+    fun item(session: CastSession, index: Int): MediaItem? = resourcesOf(session)?.items?.getOrNull(index)
+
+    /** Shows [view], the picture prepared for [request], or the whole photo when null. */
+    suspend fun showView(session: CastSession, request: CastSession.ZoomRequest, view: MediaItem?, area: PixelRect?) {
+        val res = resourcesOf(session) ?: return
+        val entry = view?.let { QueueEntry(it.title, res.server.addView(it), it.mime, it.kind, it.source.length) }
+        session.showView(request, entry, area)
+    }
+
+    /** Address of the TV [session] plays on, or null when that session is over. */
+    fun hostOf(session: CastSession): String? =
+        (_state.value.phase as? CastPhase.Casting)?.takeIf { it.session === session }?.let { hostOf(it.renderer) }
+
+    private fun resourcesOf(session: CastSession): Resources? = current?.takeIf { it.session === session }
+
     /** User ends casting: Stop on the renderer, local server closed, host finishes. */
     fun end() {
         val gen = ++generation
@@ -205,5 +223,9 @@ class CastCoordinator<T>(
     private fun release(res: Resources, stopRenderer: Boolean) {
         res.server.close()
         res.session?.let { s -> scope.launch { s.close(stopRenderer) } }
+    }
+
+    companion object {
+        fun hostOf(device: RendererDevice): String? = runCatching { URI(device.avTransportControlUrl).host }.getOrNull()
     }
 }
