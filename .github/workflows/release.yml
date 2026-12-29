@@ -82,7 +82,7 @@ jobs:
           mkdir out
           "$tools/zipalign" -c -P 16 4 in/unsigned-apk/app-release-unsigned.apk
           "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS \
+            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --v1-signing-enabled false \
             --out "out/$APK" in/unsigned-apk/app-release-unsigned.apk
           rm -f out/*.idsig
       - name: Verify the signature
